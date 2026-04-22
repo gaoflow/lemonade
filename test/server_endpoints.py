@@ -20,6 +20,7 @@ Usage:
     python server_endpoints.py
 """
 
+import contextlib
 import json
 import os
 import platform
@@ -49,6 +50,7 @@ from utils.test_models import (
     USER_MODEL_VAE_CHECKPOINT,
     get_hf_cache_dir,
     get_hf_cache_dir_candidates,
+    get_lemonade_cache_dir,
 )
 
 
@@ -108,6 +110,84 @@ class EndpointTests(ServerTestBase):
                 samples.setdefault(sample.name, []).append(sample.labels)
 
         return samples
+
+    def _get_model_info(self, model_name):
+        response = requests.get(
+            f"{self.base_url}/models/{model_name}",
+            timeout=TIMEOUT_DEFAULT,
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def _delete_model_if_present(self, model_name):
+        response = requests.post(
+            f"{self.base_url}/delete",
+            json={"model_name": model_name},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        self.assertIn(response.status_code, [200, 422])
+
+    def _pull_temp_llamacpp_alias(self, model_name, recipe_options=None):
+        base_model = self._get_model_info(ENDPOINT_TEST_MODEL)
+        payload = {
+            "model_name": model_name,
+            "checkpoint": base_model["checkpoint"],
+            "recipe": base_model["recipe"],
+        }
+        if recipe_options is not None:
+            payload["recipe_options"] = recipe_options
+
+        response = requests.post(
+            f"{self.base_url}/pull",
+            json=payload,
+            timeout=TIMEOUT_MODEL_OPERATION,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    @contextlib.contextmanager
+    def _preserve_builtin_recipe_options(self):
+        """Snapshot the shared built-in test model's saved recipe_options.json entry
+        and restore it (or remove it if it did not exist) on exit. Tests that save
+        options for the built-in (a model used across the suite) must not leak
+        persisted state into later tests. Best-effort: if the cache dir is not
+        writable by the test process, restore is skipped.
+        """
+        path = os.path.join(get_lemonade_cache_dir(), "recipe_options.json")
+
+        def _read():
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+            return {}
+
+        def _find_key(options):
+            return next(
+                (
+                    k
+                    for k in options
+                    if k == ENDPOINT_TEST_MODEL or k.endswith(f".{ENDPOINT_TEST_MODEL}")
+                ),
+                None,
+            )
+
+        pre = _read()
+        pre_key = _find_key(pre)
+        pre_entry = json.dumps(pre[pre_key]) if pre_key is not None else None
+        try:
+            yield
+        finally:
+            current = _read()
+            key = _find_key(current) or pre_key
+            if key is not None:
+                if pre_entry is not None:
+                    current[key] = json.loads(pre_entry)
+                else:
+                    current.pop(key, None)
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(current, f, indent=2)
+                except OSError:
+                    pass  # best-effort cleanup; cache not writable by this process
 
     def test_000_endpoints_registered(self):
         """Verify all expected endpoints are registered on both v0 and v1."""
@@ -1306,6 +1386,276 @@ class EndpointTests(ServerTestBase):
                 timeout=TIMEOUT_DEFAULT,
             )
         print("[OK] Cloud refresh is idempotent — re-auth produces no duplicates")
+
+    def test_012l_autoload_uses_saved_options(self):
+        """Test that inference-triggered auto-load recalls saved per-model options."""
+        custom_ctx_size = 3584
+        with self._preserve_builtin_recipe_options():
+            response = requests.post(
+                f"{self.base_url}/load",
+                json={
+                    "model_name": ENDPOINT_TEST_MODEL,
+                    "ctx_size": custom_ctx_size,
+                    "save_options": True,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(response.status_code, 200)
+
+            requests.post(
+                f"{self.base_url}/unload",
+                json={"model_name": ENDPOINT_TEST_MODEL},
+                timeout=TIMEOUT_DEFAULT,
+            )
+
+            inference_response = requests.post(
+                f"{self.base_url}/chat/completions",
+                json={
+                    "model": ENDPOINT_TEST_MODEL,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 5,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(inference_response.status_code, 200)
+
+            health = requests.get(
+                f"{self.base_url}/health", timeout=TIMEOUT_DEFAULT
+            ).json()
+            loaded = next(
+                (
+                    m
+                    for m in health.get("all_models_loaded", [])
+                    if m["model_name"] == ENDPOINT_TEST_MODEL
+                ),
+                None,
+            )
+            self.assertIsNotNone(
+                loaded, f"Model {ENDPOINT_TEST_MODEL} should be loaded"
+            )
+            self.assertEqual(
+                loaded.get("recipe_options", {}).get("ctx_size"),
+                custom_ctx_size,
+                "Auto-load should recall saved ctx_size from recipe_options.json",
+            )
+
+            print(f"[OK] Auto-load recalled saved ctx_size={custom_ctx_size}")
+
+    def test_012m_user_alias_autoload_preserves_baked_llamacpp_args(self):
+        """Test that save_options preserves existing user alias llama.cpp args."""
+        model_name = f"user.Load-Merge-Regression-{uuid.uuid4().hex[:8]}"
+        baked_args = "--repeat-penalty 1.0 --top-k 20"
+        custom_ctx_size = 3072
+
+        try:
+            self._pull_temp_llamacpp_alias(
+                model_name,
+                recipe_options={"llamacpp_args": baked_args},
+            )
+
+            response = requests.post(
+                f"{self.base_url}/load",
+                json={
+                    "model_name": model_name,
+                    "ctx_size": custom_ctx_size,
+                    "save_options": True,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(response.status_code, 200)
+
+            requests.post(
+                f"{self.base_url}/unload",
+                json={"model_name": model_name},
+                timeout=TIMEOUT_DEFAULT,
+            )
+
+            inference_response = requests.post(
+                f"{self.base_url}/chat/completions",
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 5,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(inference_response.status_code, 200)
+
+            model_data = self._get_model_info(model_name)
+            recipe_options = model_data.get("recipe_options", {})
+            self.assertEqual(recipe_options.get("ctx_size"), custom_ctx_size)
+            self.assertEqual(recipe_options.get("llamacpp_args"), baked_args)
+
+            # /health reports user models in all_models_loaded WITHOUT the "user."
+            # prefix, while /models and /load use the prefixed id — match either form.
+            health = requests.get(
+                f"{self.base_url}/health", timeout=TIMEOUT_DEFAULT
+            ).json()
+            expected_names = {model_name, model_name.removeprefix("user.")}
+            loaded = next(
+                (
+                    m
+                    for m in health.get("all_models_loaded", [])
+                    if m["model_name"] in expected_names
+                ),
+                None,
+            )
+            self.assertIsNotNone(loaded, f"Model {model_name} should be loaded")
+            self.assertEqual(
+                loaded.get("recipe_options", {}).get("ctx_size"),
+                custom_ctx_size,
+            )
+            # The loaded model's effective llamacpp_args may also include backend
+            # defaults from config.json (e.g. --host/--no-mmap/-ctk), so assert the
+            # baked args are PRESENT, not exactly equal. (The exact saved value is
+            # checked above via /models, which returns the saved Layer-3 options.)
+            self.assertIn(
+                baked_args,
+                loaded.get("recipe_options", {}).get("llamacpp_args", ""),
+            )
+
+            print(
+                f"[OK] User alias auto-load preserved ctx_size={custom_ctx_size} "
+                f"and baked llamacpp_args"
+            )
+        finally:
+            self._delete_model_if_present(model_name)
+
+    def test_012n_user_model_delete_clears_saved_options(self):
+        """Test deleting a user model removes its persisted recipe options."""
+        model_name = f"user.Delete-Recreate-Regression-{uuid.uuid4().hex[:8]}"
+        custom_ctx_size = 3328
+
+        try:
+            self._pull_temp_llamacpp_alias(model_name)
+
+            response = requests.post(
+                f"{self.base_url}/load",
+                json={
+                    "model_name": model_name,
+                    "ctx_size": custom_ctx_size,
+                    "save_options": True,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(response.status_code, 200)
+
+            model_data = self._get_model_info(model_name)
+            self.assertEqual(
+                model_data.get("recipe_options", {}).get("ctx_size"),
+                custom_ctx_size,
+            )
+
+            delete_response = requests.post(
+                f"{self.base_url}/delete",
+                json={"model_name": model_name},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(delete_response.status_code, 200)
+
+            self._pull_temp_llamacpp_alias(model_name)
+
+            recreated_model_data = self._get_model_info(model_name)
+            self.assertNotIn(
+                "ctx_size",
+                recreated_model_data.get("recipe_options", {}),
+                "Recreated user model should not inherit deleted saved ctx_size",
+            )
+
+            print("[OK] Deleting a user model cleared its saved recipe options")
+        finally:
+            self._delete_model_if_present(model_name)
+
+    def test_012p_save_options_merge_preserves_prior_saved_fields(self):
+        """A second save_options=true load that sets a DIFFERENT recipe option
+        must not clobber fields persisted by an earlier save (GapA).
+
+        Pure-API, supported path — no out-of-band edit of recipe_options.json.
+        Two save-bearing /load calls each set a distinct field. Before the fix,
+        handle_load overwrote recipe_options with ONLY the current request's
+        fields, so the second save dropped the ctx_size persisted by the first.
+        The fix merges the request over the model's prior saved options, so both
+        fields survive and a later option-free load still recalls ctx_size.
+        """
+        # Re-pull defensively: earlier tests create+delete user aliases on this
+        # built-in's checkpoint, which can remove the shared blob on some cache
+        # layouts — keep this test order-independent.
+        requests.post(
+            f"{self.base_url}/pull",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_MODEL_OPERATION,
+        )
+
+        first_ctx = 8192
+        custom_args = "--top-k 20"
+
+        # Restores (or removes) the built-in's saved entry on exit so this test
+        # does not leak persisted state into later tests.
+        with self._preserve_builtin_recipe_options():
+            # Save #1: persist ctx_size only.
+            r1 = requests.post(
+                f"{self.base_url}/load",
+                json={
+                    "model_name": ENDPOINT_TEST_MODEL,
+                    "ctx_size": first_ctx,
+                    "save_options": True,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(r1.status_code, 200)
+
+            # Save #2: persist a DIFFERENT field (llamacpp_args) with NO ctx_size.
+            # The pre-fix code clobbered the saved entry with just this request's
+            # fields, dropping the ctx_size from save #1.
+            r2 = requests.post(
+                f"{self.base_url}/load",
+                json={
+                    "model_name": ENDPOINT_TEST_MODEL,
+                    "llamacpp_args": custom_args,
+                    "save_options": True,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(r2.status_code, 200)
+
+            # /models returns the saved Layer-3 options. Both fields must survive.
+            saved = self._get_model_info(ENDPOINT_TEST_MODEL).get("recipe_options", {})
+            self.assertEqual(
+                saved.get("ctx_size"),
+                first_ctx,
+                "Second save must not clobber ctx_size persisted by the first save",
+            )
+            self.assertEqual(
+                saved.get("llamacpp_args"),
+                custom_args,
+                "Second save should persist its own llamacpp_args",
+            )
+
+            # Effective recall: an option-free reload must still apply the merged
+            # ctx_size, proving the preserved value is used and not just stored.
+            requests.post(
+                f"{self.base_url}/unload",
+                json={"model_name": ENDPOINT_TEST_MODEL},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            r3 = requests.post(
+                f"{self.base_url}/load",
+                json={"model_name": ENDPOINT_TEST_MODEL},
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(r3.status_code, 200)
+
+            loaded = self._get_loaded_model_info(ENDPOINT_TEST_MODEL)
+            self.assertIsNotNone(loaded, f"{ENDPOINT_TEST_MODEL} should be loaded")
+            self.assertEqual(
+                loaded.get("recipe_options", {}).get("ctx_size"),
+                first_ctx,
+                "Option-free reload should recall the merged ctx_size",
+            )
+            print(
+                f"[OK] save_options merge preserved prior ctx_size={first_ctx} "
+                f"alongside a newly-saved llamacpp_args"
+            )
 
     def test_013_unload_specific_model(self):
         """Test unloading a specific model by name."""
