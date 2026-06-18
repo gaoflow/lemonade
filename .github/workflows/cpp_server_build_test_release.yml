@@ -503,13 +503,23 @@ jobs:
         shell: bash
         env:
           APP_CONNECT_KEY: ${{ secrets.MACOS_APP_CONNECT_KEY_GERAMY }}
+          ENABLE_SIGNING: ${{ inputs.enable_signing }}
         run: |
-          if [ -n "$APP_CONNECT_KEY" ]; then
-            echo "has_signing=true" >> $GITHUB_OUTPUT
-            echo "Signing secrets available - will build signed .pkg"
+          # Only use the signed macOS path for release tags or when explicitly
+          # requested via workflow_dispatch. PR/branch CI should stay on the
+          # unsigned path so the local macOS tests and isolated whisper Metal job
+          # actually run, even when signing secrets are available to the workflow.
+          if [[ "$GITHUB_REF" == refs/tags/v* || "$ENABLE_SIGNING" == "true" ]]; then
+            if [ -n "$APP_CONNECT_KEY" ]; then
+              echo "has_signing=true" >> "$GITHUB_OUTPUT"
+              echo "Signing enabled for release/manual signing workflow"
+            else
+              echo "has_signing=false" >> "$GITHUB_OUTPUT"
+              echo "Signing requested but secrets are not available; using unsigned path"
+            fi
           else
-            echo "has_signing=false" >> $GITHUB_OUTPUT
-            echo "No signing secrets - will build and test locally"
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            echo "Signing disabled for PR/branch CI; using unsigned test path"
           fi
 
       - name: Setup macOS Keychain
